@@ -1,5 +1,7 @@
 import time
 import logging
+from urllib.parse import quote
+
 import requests
 from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
 
@@ -139,6 +141,14 @@ class OpenAlexClient:
             "select": "id,doi,title,publication_year,publication_date,cited_by_count,type,primary_location,authorships,concepts,topics,keywords,abstract_inverted_index,open_access,primary_topic",
         }
         return self.get("/works", params).get("results", [])
+
+    def get_work_by_doi(self, doi):
+        normalized = (doi or "").strip()
+        normalized = normalized.replace("https://doi.org/", "").replace("http://doi.org/", "")
+        normalized = normalized.replace("doi:", "", 1).strip()
+        if not normalized:
+            return None
+        return self.get(f"/works/doi:{quote(normalized, safe='')}")
 
     def search_works_by_topic_and_institution(self, institution_id, topic_keywords, max_results=200):
         inst_id = extract_openalex_id(institution_id)

@@ -1,4 +1,5 @@
 import logging
+from pathlib import Path
 
 from src.openalex_client import OpenAlexClient
 from src.summarize import (
@@ -9,6 +10,13 @@ from src.summarize import (
     generate_outreach_angle,
 )
 from src.scoring import compute_ai_ml_relevance, compute_confidence_score
+from src.email_enrichment import EmailEnricher, email_output_defaults
+from src.email_outputs import (
+    preserve_stronger_email_evidence,
+    should_process_email_row,
+    write_email_sidecars,
+)
+from src.schema import CRM_FIELDS
 from src.utils import (
     now_iso,
     safe_get,
@@ -157,6 +165,24 @@ def extract_publication_years(works):
     return sorted(years)
 
 
+def extract_paper_keywords(work, max_keywords=8):
+    keywords = []
+    seen = set()
+    for source_key in ("topics", "concepts", "x_concepts"):
+        for item in work.get(source_key) or []:
+            name = item.get("display_name")
+            if not name:
+                continue
+            normalized = name.strip()
+            dedupe_key = normalized.lower()
+            if dedupe_key not in seen:
+                seen.add(dedupe_key)
+                keywords.append(normalized)
+            if len(keywords) >= max_keywords:
+                return keywords
+    return keywords
+
+
 def extract_paper_details(works):
     details = []
     for w in works:
@@ -165,6 +191,8 @@ def extract_paper_details(works):
         best_loc = w.get("best_oa_location") or loc
         landing_page = (best_loc or {}).get("landing_page_url")
         pdf_url = (oa or {}).get("oa_url") or (best_loc or {}).get("pdf_url")
+        abstract = reconstruct_abstract(w.get("abstract_inverted_index"))
+        keywords = extract_paper_keywords(w)
         details.append({
             "title": w.get("title", ""),
             "year": w.get("publication_year"),
@@ -172,6 +200,9 @@ def extract_paper_details(works):
             "openalex_id": extract_openalex_id(w.get("id")),
             "landing_page_url": landing_page,
             "pdf_url": pdf_url,
+            "description": abstract,
+            "keywords": keywords,
+            "paper_topic": keywords[0] if keywords else None,
             "is_oa": (oa or {}).get("is_oa"),
             "oa_status": (oa or {}).get("oa_status"),
             "cited_by_count": w.get("cited_by_count"),
@@ -179,7 +210,7 @@ def extract_paper_details(works):
     return details
 
 
-def enrich_single_professor(client, row):
+def enrich_single_professor(client, row, email_enricher=None):
     country = (row.get("country") or "").strip()
     university = (row.get("university_name") or "").strip()
     prof_name = (row.get("professor_name") or "").strip()
@@ -220,9 +251,9 @@ def enrich_single_professor(client, row):
         "confidence_score": None,
         "notes": "",
     }
+    result.update(email_output_defaults("lookup_disabled"))
 
     notes = []
-
     inst, inst_conf, inst_note = match_institution(client, university, country)
     if inst:
         inst_id = safe_get(inst, "id")
@@ -319,35 +350,57 @@ def enrich_single_professor(client, row):
     if auth_note:
         notes.append(auth_note)
 
+    if email_enricher:
+        try:
+            email_profile = dict(row)
+            email_profile.update(result)
+            result.update(email_enricher.enrich(email_profile).to_output_fields())
+        except Exception as exc:
+            logger.warning("Email enrichment failed for %s: %s", prof_name or result.get("professor_name"), exc)
+            result.update(email_output_defaults("error"))
+            result["email_lookup_notes"] = f"Email enrichment error: {exc}"
+
     result["notes"] = "; ".join(notes) if notes else None
     return result
 
 
-def run_enrich_professors(input_path, output_path):
+def run_enrich_professors(input_path, output_path, email_config=None, progress_callback=None, should_cancel=None):
     import csv
     from src.utils import read_csv, write_csv, write_jsonl
 
     client = OpenAlexClient()
+    email_enricher = EmailEnricher(email_config) if email_config else None
     rows = read_csv(input_path)
-
-    CSV_FIELDS = [
-        "country", "university_name", "institution_openalex_id",
-        "institution_openalex_url", "department", "professor_name",
-        "professor_openalex_id", "professor_openalex_url", "orcid",
-        "google_scholar_url", "linkedin_url", "email", "current_affiliation",
-        "works_count", "cited_by_count", "h_index", "i10_index",
-        "research_topics", "coauthors", "publication_years",
-        "recent_papers", "paper_details", "latest_paper_year",
-        "latest_paper_title", "top_venues", "ai_ml_relevance_score",
-        "paper_summaries", "possible_research_gap", "outreach_angle",
-        "data_source", "last_checked_at", "confidence_score", "notes",
-    ]
+    previous_rows = read_csv(output_path) if Path(output_path).exists() else []
+    previous_by_key = {_row_key(row): row for row in previous_rows}
+    CSV_FIELDS = CRM_FIELDS
 
     results = []
     for i, row in enumerate(rows):
+        if should_cancel and should_cancel():
+            logger.warning("Professor enrichment cancelled after %s/%s rows", i, len(rows))
+            break
+        if progress_callback:
+            progress_callback(i, len(rows), row)
         logger.info(f"Processing professor {i+1}/{len(rows)}: {row.get('professor_name', 'N/A')}")
+        previous = previous_by_key.get(_row_key(row))
+        if email_config and (email_config.resume or email_config.only_missing_emails or email_config.retry_email_errors) and not should_process_email_row(
+            previous,
+            only_missing=email_config.only_missing_emails,
+            retry_errors=email_config.retry_email_errors,
+            force=email_config.force_email_recheck,
+        ):
+            results.append(previous)
+            if progress_callback:
+                progress_callback(i + 1, len(rows), row)
+            continue
         try:
-            enriched = enrich_single_professor(client, row)
+            enriched = enrich_single_professor(client, row, email_enricher=email_enricher)
+            enriched = preserve_stronger_email_evidence(
+                enriched,
+                previous,
+                force=bool(email_config and email_config.force_email_recheck),
+            )
             results.append(enriched)
         except Exception as e:
             logger.error(f"Error processing row {i}: {e}")
@@ -360,12 +413,22 @@ def run_enrich_professors(input_path, output_path):
             results[-1]["data_source"] = "OpenAlex"
             results[-1]["last_checked_at"] = now_iso()
             results[-1]["notes"] = f"Error during enrichment: {e}"
+            results[-1].update(email_output_defaults("error"))
+        write_csv(output_path, results, CSV_FIELDS)
+        if email_config and email_config.enabled and (email_config.write_history or email_config.write_manual_review or email_config.write_run_report):
+            write_email_sidecars(output_path, results, previous_rows=previous_rows)
+        if progress_callback:
+            progress_callback(i + 1, len(rows), row)
 
     write_csv(output_path, results, CSV_FIELDS)
     jsonl_path = output_path.replace(".csv", ".jsonl") if output_path.endswith(".csv") else output_path + ".jsonl"
     write_jsonl(jsonl_path, results)
 
-    papers_path = output_path.replace("openalex_professor_crm.csv", "papers.jsonl") if "openalex_professor_crm" in output_path else "data/output/papers.jsonl"
+    output_file = Path(output_path)
+    if output_file.name == "openalex_professor_crm.csv":
+        papers_path = str(output_file.with_name("papers.jsonl"))
+    else:
+        papers_path = str(output_file.with_name(f"{output_file.stem}_papers.jsonl"))
     papers_rows = []
     for r in results:
         details = r.get("paper_details")
@@ -388,5 +451,15 @@ def run_enrich_professors(input_path, output_path):
     if papers_rows:
         write_jsonl(papers_path, papers_rows)
         logger.info(f"Wrote {len(papers_rows)} paper records to {papers_path}")
+    if email_config and email_config.enabled and (email_config.write_history or email_config.write_manual_review or email_config.write_run_report):
+        write_email_sidecars(output_path, results, previous_rows=previous_rows)
 
     logger.info(f"Wrote {len(results)} records to {output_path} and {jsonl_path}")
+
+
+def _row_key(row):
+    return (
+        row.get("professor_openalex_id") or "",
+        (row.get("professor_name") or "").strip().lower(),
+        (row.get("university_name") or "").strip().lower(),
+    )

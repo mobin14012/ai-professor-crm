@@ -8,6 +8,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+SPREADSHEET_FORMULA_PREFIXES = ("=", "+", "-", "@")
+
 
 def setup_logging(level=logging.INFO):
     logging.basicConfig(
@@ -93,7 +95,7 @@ def write_csv(path, rows, fieldnames):
     with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(rows)
+        writer.writerows(sanitize_row_for_spreadsheet(row) for row in rows)
 
 
 def write_jsonl(path, rows):
@@ -117,3 +119,17 @@ def safe_get(dct, *keys, default=None):
         if dct is None:
             return default
     return dct if dct is not None else default
+
+
+def escape_spreadsheet_cell(value):
+    if isinstance(value, str) and value.startswith(SPREADSHEET_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def sanitize_row_for_spreadsheet(row):
+    return {key: escape_spreadsheet_cell(value) for key, value in row.items()}
+
+
+def sanitize_rows_for_spreadsheet(rows):
+    return [sanitize_row_for_spreadsheet(row) for row in rows]

@@ -1,6 +1,6 @@
-country,university_name,professor_name,research_area
-United States,Massachusetts Institute of Technology,Daniela Rus,artificial intelligence
-United States,Stanford University,Fei-Fei Li,computer vision
-United Kingdom,University of Cambridge,Zoubin Ghahramani,machine learning
-Canada,University of Toronto,Geoffrey Hinton,deep learning
-Switzerland,ETH Zurich,Jürgen Schmidhuber,artificial intelligence
+country,university_name,professor_name,research_area,profile_url,faculty_url,homepage_url,email_source_url
+United States,Massachusetts Institute of Technology,Daniela Rus,artificial intelligence,,,,
+United States,Stanford University,Fei-Fei Li,computer vision,,,,
+United Kingdom,University of Cambridge,Zoubin Ghahramani,machine learning,,,,
+Canada,University of Toronto,Geoffrey Hinton,deep learning,,,,
+Switzerland,ETH Zurich,Jürgen Schmidhuber,artificial intelligence,,,,

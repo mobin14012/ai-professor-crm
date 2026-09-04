@@ -1,11 +1,26 @@
 import logging
 from collections import defaultdict
+from pathlib import Path
 
 from src.openalex_client import OpenAlexClient
-from src.enrich_professors import match_institution, enrich_single_professor, extract_coauthors, extract_publication_years, extract_paper_details
-from src.summarize import extract_top_venues, generate_paper_summary, generate_research_gap, generate_outreach_angle
+from src.enrich_professors import (
+    match_institution,
+    enrich_single_professor,
+    extract_coauthors,
+    extract_publication_years,
+    extract_paper_details,
+)
+from src.summarize import (
+    extract_top_venues,
+    generate_paper_summary,
+    generate_research_gap,
+    generate_outreach_angle,
+)
 from src.scoring import compute_ai_ml_relevance, compute_confidence_score
+from src.schema import CRM_FIELDS
 from src.utils import now_iso, extract_openalex_id, safe_get
+from src.email_enrichment import EmailEnricher, email_output_defaults
+from src.email_outputs import write_email_sidecars
 
 logger = logging.getLogger(__name__)
 
@@ -17,7 +32,7 @@ AI_ML_SEARCH_KEYWORDS = [
 ]
 
 
-def discover_authors_by_university(client, university_name, country, research_area, max_authors=50):
+def discover_authors_by_university(client, university_name, country, research_area, max_authors=50, email_enricher=None):
     inst, inst_conf, inst_note = match_institution(client, university_name, country)
     if not inst:
         logger.warning(f"Could not match institution for '{university_name}'")
@@ -136,6 +151,7 @@ def discover_authors_by_university(client, university_name, country, research_ar
                 "confidence_score": None,
                 "notes": "",
             }
+            result.update(email_output_defaults("lookup_disabled"))
 
             topics = author.get("topics") or []
             if topics:
@@ -181,6 +197,13 @@ def discover_authors_by_university(client, university_name, country, research_ar
                 result["outreach_angle"] = generate_outreach_angle(author, works)
 
             result["confidence_score"] = compute_confidence_score(author, bool(inst))
+            if email_enricher:
+                try:
+                    result.update(email_enricher.enrich(result).to_output_fields())
+                except Exception as exc:
+                    logger.warning("Email enrichment failed for discovered author %s: %s", aid, exc)
+                    result.update(email_output_defaults("error"))
+                    result["email_lookup_notes"] = f"Email enrichment error: {exc}"
             results.append(result)
         except Exception as e:
             logger.warning(f"Error enriching author {aid}: {e}")
@@ -190,27 +213,29 @@ def discover_authors_by_university(client, university_name, country, research_ar
     return results
 
 
-def run_discover_by_university(input_path, output_path, max_authors_per_university=50):
+def run_discover_by_university(
+    input_path,
+    output_path,
+    max_authors_per_university=50,
+    email_config=None,
+    progress_callback=None,
+    should_cancel=None,
+):
     from src.utils import read_csv, write_csv, write_jsonl
 
     client = OpenAlexClient()
+    email_enricher = EmailEnricher(email_config) if email_config else None
     rows = read_csv(input_path)
-
-    CSV_FIELDS = [
-        "country", "university_name", "institution_openalex_id",
-        "institution_openalex_url", "department", "professor_name",
-        "professor_openalex_id", "professor_openalex_url", "orcid",
-        "google_scholar_url", "linkedin_url", "email", "current_affiliation",
-        "works_count", "cited_by_count", "h_index", "i10_index",
-        "research_topics", "coauthors", "publication_years",
-        "recent_papers", "paper_details", "latest_paper_year",
-        "latest_paper_title", "top_venues", "ai_ml_relevance_score",
-        "paper_summaries", "possible_research_gap", "outreach_angle",
-        "data_source", "last_checked_at", "confidence_score", "notes",
-    ]
+    previous_rows = read_csv(output_path) if Path(output_path).exists() else []
+    CSV_FIELDS = CRM_FIELDS
 
     all_results = []
     for i, row in enumerate(rows):
+        if should_cancel and should_cancel():
+            logger.warning("University discovery cancelled after %s/%s rows", i, len(rows))
+            break
+        if progress_callback:
+            progress_callback(i, len(rows), row)
         country = (row.get("country") or "").strip()
         university = (row.get("university_name") or "").strip()
         research_area = (row.get("research_area") or "").strip()
@@ -222,14 +247,22 @@ def run_discover_by_university(input_path, output_path, max_authors_per_universi
             authors = discover_authors_by_university(
                 client, university, country, research_area,
                 max_authors=max_authors_per_university,
+                email_enricher=email_enricher,
             )
             all_results.extend(authors)
+            write_csv(output_path, all_results, CSV_FIELDS)
+            if email_config and email_config.enabled and (email_config.write_history or email_config.write_manual_review or email_config.write_run_report):
+                write_email_sidecars(output_path, all_results, previous_rows=previous_rows)
             logger.info(f"  Found {len(authors)} AI/ML authors")
         except Exception as e:
             logger.error(f"Error processing university '{university}': {e}")
+        if progress_callback:
+            progress_callback(i + 1, len(rows), row)
 
     all_results.sort(key=lambda r: r["ai_ml_relevance_score"] or 0, reverse=True)
     write_csv(output_path, all_results, CSV_FIELDS)
     jsonl_path = output_path.replace(".csv", ".jsonl") if output_path.endswith(".csv") else output_path + ".jsonl"
     write_jsonl(jsonl_path, all_results)
+    if email_config and email_config.enabled and (email_config.write_history or email_config.write_manual_review or email_config.write_run_report):
+        write_email_sidecars(output_path, all_results, previous_rows=previous_rows)
     logger.info(f"Wrote {len(all_results)} records to {output_path} and {jsonl_path}")
